@@ -4,11 +4,14 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 
-#include <CDetour/detours.h>
 #include <eiface.h>
 #include <iclient.h>
 #include <inetmsghandler.h>
+#include <iserver.h>
+#include <khook.hpp>
+#include <safetyhook.hpp>
 
 IServer *g_pServer;
 IServerGameClients *g_pServerGameClients;
@@ -17,20 +20,15 @@ class CBaseClient;
 class CClientFrame;
 class bf_write;
 
-SH_DECL_HOOK1(IClientMessageHandler, ProcessBaselineAck, SH_NOATTRIB, 0, bool, CLC_BaselineAck *);
-
 namespace safeproxy {
 
 namespace {
 
-CDetour *s_SVComputeClientPacks_detour;
-CDetour *s_GetPackedEntity_detour;
-CDetour *s_WriteDeltaEntities_detour;
-CDetour *s_GetReplayDelay_detour;
-
-bool s_BaselineAckHookTried;
-int s_BaselineAckHookID;
-int s_BaselineAckPostHookID;
+std::optional<KHook::Function<void, int, CGameClient **, CFrameSnapshot *>> s_ComputeClientPacksHook;
+std::optional<KHook::Member<IServer, void, CBaseClient *, CClientFrame *, CClientFrame *, bf_write *>> s_WriteDeltaEntitiesHook;
+std::optional<KHook::Virtual<IServerGameClients, int, edict_t *, int &>> s_GetReplayDelayHook;
+std::optional<KHook::Virtual<IClientMessageHandler, bool, CLC_BaselineAck *>> s_BaselineAckHook;
+safetyhook::InlineHook s_GetPackedEntityHook;
 
 uint8_t *BaseClientOf(IClientMessageHandler *handler)
 {
@@ -45,117 +43,105 @@ int BaselineUpdateTick(const uint8_t *base)
 // Acks are processed between sends, never during one.
 int s_ackedUpdateTick = -1;
 
-bool Hook_ProcessBaselineAck(CLC_BaselineAck *msg)
+KHook::Return<bool> Hook_ProcessBaselineAck(IClientMessageHandler *handler, CLC_BaselineAck *msg)
 {
-	s_ackedUpdateTick = BaselineUpdateTick(BaseClientOf(META_IFACEPTR(IClientMessageHandler)));
-	RETURN_META_VALUE(MRES_IGNORED, true);
+	s_ackedUpdateTick = BaselineUpdateTick(BaseClientOf(handler));
+	return {KHook::Action::Ignore};
 }
 
-bool Hook_ProcessBaselineAck_Post(CLC_BaselineAck *msg)
+KHook::Return<bool> Hook_ProcessBaselineAck_Post(IClientMessageHandler *handler, CLC_BaselineAck *msg)
 {
 	if (s_ackedUpdateTick < 0)
-		RETURN_META_VALUE(MRES_IGNORED, true);
+		return {KHook::Action::Ignore};
 
-	uint8_t *base = BaseClientOf(META_IFACEPTR(IClientMessageHandler));
+	uint8_t *base = BaseClientOf(handler);
 	IClient *iclient = reinterpret_cast<IClient *>(base + kBaseClientIClientOffset);
 	const uint32_t *baselines_sent = reinterpret_cast<const uint32_t *>(base + g_Offsets.CBaseClient_m_BaselinesSent);
 	// Only an accepted ack clears m_nBaselineUpdateTick inside the call.
 	if (BaselineUpdateTick(base) < 0)
 		OnBaselineAccepted(iclient->GetPlayerSlot(), s_ackedUpdateTick, baselines_sent);
 	// A failed ack can leave part of the update in the engine's baseline.
-	else if (!META_RESULT_ORIG_RET(bool))
+	else if (KHook::WasOriginalFunctionSkipped() || !KHook::GetOriginalReturn<bool>())
 		OnBaselineAckFailed(iclient->GetPlayerSlot(), baselines_sent);
-	RETURN_META_VALUE(MRES_IGNORED, true);
+	return {KHook::Action::Ignore};
 }
 
-void UnloadBaselineAckHook()
-{
-	int *hook_ids[] = {
-		&s_BaselineAckPostHookID,
-		&s_BaselineAckHookID,
-	};
-
-	for (int *hook_id : hook_ids)
-	{
-		if (*hook_id)
-		{
-			SH_REMOVE_HOOK_ID(*hook_id);
-			*hook_id = 0;
-		}
-	}
-}
-
-// Every CGameClient shares the hooked vtable.
-void InstallBaselineAckHook(CGameClient *client)
-{
-	s_BaselineAckHookTried = true;
-
-	IClientMessageHandler *handler = reinterpret_cast<IClientMessageHandler *>(reinterpret_cast<uint8_t *>(client) + kBaseClientMessageHandlerOffset);
-	s_BaselineAckHookID = SH_ADD_VPHOOK(IClientMessageHandler, ProcessBaselineAck, handler, SH_STATIC(Hook_ProcessBaselineAck), false);
-	s_BaselineAckPostHookID = SH_ADD_VPHOOK(IClientMessageHandler, ProcessBaselineAck, handler, SH_STATIC(Hook_ProcessBaselineAck_Post), true);
-	if (!s_BaselineAckHookID || !s_BaselineAckPostHookID)
-	{
-		UnloadBaselineAckHook();
-		g_pSM->LogError(myself, "Could not hook IClientMessageHandler::ProcessBaselineAck");
-	}
-}
-
-DETOUR_DECL_STATIC3(Detour_SV_ComputeClientPacks, void, int, clientCount, CGameClient **, clients, CFrameSnapshot *, snapshot)
+KHook::Return<void> Hook_SV_ComputeClientPacks(int clientCount, CGameClient **clients, CFrameSnapshot *snapshot)
 {
 	// The L4D games have no IVEngineServer::GetIServer, and every client passed here belongs to the game server.
 	if (!g_pServer && clientCount > 0)
 		g_pServer = reinterpret_cast<IClient *>(reinterpret_cast<uint8_t *>(clients[0]) + kBaseClientIClientOffset)->GetServer();
 
-	// Packing runs before this frame's sends, so the hook is in place before any baseline update.
-	if (!s_BaselineAckHookTried && clientCount > 0)
-		InstallBaselineAckHook(clients[0]);
+	// Every CGameClient shares the hooked vtable. Packing runs before this frame's sends, so the hook is in place before any baseline update.
+	if (clientCount > 0 && !s_BaselineAckHook->IsActive())
+		s_BaselineAckHook->AddGlobal(reinterpret_cast<IClientMessageHandler *>(reinterpret_cast<uint8_t *>(clients[0]) + kBaseClientMessageHandlerOffset));
 
 	PreComputePacks(clientCount);
-	DETOUR_STATIC_CALL(Detour_SV_ComputeClientPacks)(clientCount, clients, snapshot);
-	PostComputePacks(clientCount, clients, snapshot);
+	return {KHook::Action::Ignore};
 }
 
-DETOUR_DECL_MEMBER2(Detour_GetPackedEntity, PackedEntity *, CFrameSnapshot *, pSnapshot, int, entity)
+KHook::Return<void> Hook_SV_ComputeClientPacks_Post(int clientCount, CGameClient **clients, CFrameSnapshot *snapshot)
 {
-	PackedEntity *original = DETOUR_MEMBER_CALL(Detour_GetPackedEntity)(pSnapshot, entity);
-	return OnGetPackedEntity(pSnapshot, entity, original);
+	PostComputePacks(clientCount, clients, snapshot);
+	return {KHook::Action::Ignore};
 }
 
-// sv_parallel_sendsnapshot runs this on several threads, and SourceHook isn't thread-safe.
-DETOUR_DECL_MEMBER4(Detour_WriteDeltaEntities, void, CBaseClient *, client, CClientFrame *, to, CClientFrame *, from, bf_write &, pBuf)
+class GetPackedEntityDetour
+{
+public:
+	PackedEntity *Detour(CFrameSnapshot *snapshot, int entity)
+	{
+		PackedEntity *original = s_GetPackedEntityHook.unsafe_thiscall<PackedEntity *>(this, snapshot, entity);
+		return OnGetPackedEntity(snapshot, entity, original);
+	}
+};
+
+// sv_parallel_sendsnapshot runs WriteDeltaEntities on several threads.
+thread_local int t_deltaSlot;
+thread_local int t_baselineTickBefore;
+
+KHook::Return<void> Hook_WriteDeltaEntities(IServer *server, CBaseClient *client, CClientFrame *to, CClientFrame *from, bf_write *pBuf)
 {
 	// CHLTVServer and CReplayServer inherit this function, and their clients' slots overlap the game server's.
-	if (reinterpret_cast<void *>(this) != g_pServer)
-	{
-		DETOUR_MEMBER_CALL(Detour_WriteDeltaEntities)(client, to, from, pBuf);
-		return;
-	}
+	if (server != g_pServer)
+		return {KHook::Action::Ignore};
 
 	uint8_t *base = reinterpret_cast<uint8_t *>(client);
 	IClient *iclient = reinterpret_cast<IClient *>(base + kBaseClientIClientOffset);
 	// SourceTV and Replay demo writers call this with their bot. Demos keep the real state.
-	int slot = iclient->IsFakeClient() ? -1 : iclient->GetPlayerSlot();
+	t_deltaSlot = iclient->IsFakeClient() ? -1 : iclient->GetPlayerSlot();
+	t_baselineTickBefore = BaselineUpdateTick(base);
 
-	const void *baseline = *reinterpret_cast<void **>(base + g_Offsets.CBaseClient_m_pBaseline);
-	const int &baseline_update_tick = *reinterpret_cast<int *>(base + g_Offsets.CBaseClient_m_nBaselineUpdateTick);
-	const uint32_t *baselines_sent = reinterpret_cast<const uint32_t *>(base + g_Offsets.CBaseClient_m_BaselinesSent);
-	const int pending_before = baseline_update_tick;
-
-	PreWriteDelta(slot, baseline);
-	DETOUR_MEMBER_CALL(Detour_WriteDeltaEntities)(client, to, from, pBuf);
-	PreWriteDelta(-1, nullptr);
-
-	// The call sets m_nBaselineUpdateTick when it sends a baseline update.
-	if (slot >= 0 && pending_before < 0 && baseline_update_tick >= 0)
-		OnBaselineUpdateSent(slot, baseline_update_tick, baselines_sent);
+	PreWriteDelta(t_deltaSlot, *reinterpret_cast<void **>(base + g_Offsets.CBaseClient_m_pBaseline));
+	return {KHook::Action::Ignore};
 }
 
-// sv_parallel_sendsnapshot runs this on several threads. A client disconnected mid-snapshot has a null edict, which the game reads as the world.
-DETOUR_DECL_MEMBER2(Detour_GetReplayDelay, int, edict_t *, player, int &, entity)
+KHook::Return<void> Hook_WriteDeltaEntities_Post(IServer *server, CBaseClient *client, CClientFrame *to, CClientFrame *from, bf_write *pBuf)
+{
+	if (server != g_pServer)
+		return {KHook::Action::Ignore};
+
+	PreWriteDelta(-1, nullptr);
+
+	uint8_t *base = reinterpret_cast<uint8_t *>(client);
+	const int baseline_update_tick = BaselineUpdateTick(base);
+	// The call sets m_nBaselineUpdateTick when it sends a baseline update.
+	if (t_deltaSlot >= 0 && t_baselineTickBefore < 0 && baseline_update_tick >= 0)
+		OnBaselineUpdateSent(t_deltaSlot, baseline_update_tick, reinterpret_cast<const uint32_t *>(base + g_Offsets.CBaseClient_m_BaselinesSent));
+	return {KHook::Action::Ignore};
+}
+
+// A client disconnected mid-snapshot has a null edict, which the game reads as the world.
+KHook::Return<int> Hook_GetReplayDelay(IServerGameClients *gameclients, edict_t *player, int &entity)
 {
 	if (!player)
-		return 0;
-	return DETOUR_MEMBER_CALL(Detour_GetReplayDelay)(player, entity);
+		return {KHook::Action::Supersede, 0};
+	return {KHook::Action::Ignore};
+}
+
+bool IsDetoured(void *target)
+{
+	return KHook::FindOriginal(target) != target;
 }
 
 } // anonymous namespace
@@ -163,68 +149,60 @@ DETOUR_DECL_MEMBER2(Detour_GetReplayDelay, int, edict_t *, player, int &, entity
 PackedEntity *EngineGetPackedEntity(CFrameSnapshot *snapshot, int entity)
 {
 	// The engine's GetPackedEntity never reads its this pointer.
-	static Detour_GetPackedEntityClass manager;
-	return (manager.*Detour_GetPackedEntityClass::Detour_GetPackedEntity_Actual)(snapshot, entity);
+	return s_GetPackedEntityHook.unsafe_thiscall<PackedEntity *>(static_cast<void *>(nullptr), snapshot, entity);
 }
 
 bool InstallHooks(char *error, size_t maxlen)
 {
-	s_SVComputeClientPacks_detour = DETOUR_CREATE_STATIC(Detour_SV_ComputeClientPacks, g_Offsets.SV_ComputeClientPacks);
-	if (!s_SVComputeClientPacks_detour)
+	const int baseline_ack_index = KHook::GetVtableIndex(&IClientMessageHandler::ProcessBaselineAck);
+	if (baseline_ack_index < 0)
+	{
+		snprintf(error, maxlen, "Could not hook IClientMessageHandler::ProcessBaselineAck");
+		return false;
+	}
+	s_BaselineAckHook.emplace(baseline_ack_index, &Hook_ProcessBaselineAck, &Hook_ProcessBaselineAck_Post);
+
+	s_ComputeClientPacksHook.emplace(&Hook_SV_ComputeClientPacks, &Hook_SV_ComputeClientPacks_Post);
+	s_ComputeClientPacksHook->Configure(g_Offsets.SV_ComputeClientPacks);
+	if (!IsDetoured(g_Offsets.SV_ComputeClientPacks))
 	{
 		snprintf(error, maxlen, "Could not create SV_ComputeClientPacks detour");
 		return false;
 	}
 
-	s_GetPackedEntity_detour = DETOUR_CREATE_MEMBER(Detour_GetPackedEntity, g_Offsets.CFrameSnapshotManager_GetPackedEntity);
-	if (!s_GetPackedEntity_detour)
+	auto packed_entity_hook = safetyhook::InlineHook::create(g_Offsets.CFrameSnapshotManager_GetPackedEntity, KHook::ExtractMFP(&GetPackedEntityDetour::Detour));
+	if (!packed_entity_hook)
 	{
 		snprintf(error, maxlen, "Could not create CFrameSnapshotManager::GetPackedEntity detour");
 		return false;
 	}
+	s_GetPackedEntityHook = std::move(*packed_entity_hook);
 
-	s_WriteDeltaEntities_detour = DETOUR_CREATE_MEMBER(Detour_WriteDeltaEntities, g_Offsets.CBaseServer_WriteDeltaEntities);
-	if (!s_WriteDeltaEntities_detour)
+	s_WriteDeltaEntitiesHook.emplace(g_Offsets.CBaseServer_WriteDeltaEntities, &Hook_WriteDeltaEntities, &Hook_WriteDeltaEntities_Post);
+	if (!IsDetoured(g_Offsets.CBaseServer_WriteDeltaEntities))
 	{
 		snprintf(error, maxlen, "Could not create CBaseServer::WriteDeltaEntities detour");
 		return false;
 	}
 
-	void *get_replay_delay = SH_GET_ORIG_VFNPTR_ENTRY(g_pServerGameClients, &IServerGameClients::GetReplayDelay);
-	s_GetReplayDelay_detour = DETOUR_CREATE_MEMBER(Detour_GetReplayDelay, get_replay_delay);
-	if (!s_GetReplayDelay_detour)
+	const int replay_delay_index = KHook::GetVtableIndex(&IServerGameClients::GetReplayDelay);
+	if (replay_delay_index < 0)
 	{
-		snprintf(error, maxlen, "Could not create IServerGameClients::GetReplayDelay detour");
+		snprintf(error, maxlen, "Could not hook IServerGameClients::GetReplayDelay");
 		return false;
 	}
-
-	s_SVComputeClientPacks_detour->EnableDetour();
-	s_GetPackedEntity_detour->EnableDetour();
-	s_WriteDeltaEntities_detour->EnableDetour();
-	s_GetReplayDelay_detour->EnableDetour();
+	s_GetReplayDelayHook.emplace(replay_delay_index, &Hook_GetReplayDelay, nullptr);
+	s_GetReplayDelayHook->Add(g_pServerGameClients);
 	return true;
 }
 
 void UnloadHooks()
 {
-	UnloadBaselineAckHook();
-	s_BaselineAckHookTried = false;
-
-	CDetour **detours[] = {
-		&s_GetReplayDelay_detour,
-		&s_WriteDeltaEntities_detour,
-		&s_GetPackedEntity_detour,
-		&s_SVComputeClientPacks_detour,
-	};
-
-	for (CDetour **detour : detours)
-	{
-		if (*detour)
-		{
-			(*detour)->Destroy();
-			*detour = nullptr;
-		}
-	}
+	s_BaselineAckHook.reset();
+	s_GetReplayDelayHook.reset();
+	s_WriteDeltaEntitiesHook.reset();
+	s_GetPackedEntityHook.reset();
+	s_ComputeClientPacksHook.reset();
 }
 
 } // namespace safeproxy
