@@ -12,7 +12,6 @@ sourceFiles = [
   'natives.cpp',
   'reencode.cpp',
   'transmit.cpp',
-  os.path.join(Extension.sm_root, 'public', 'CDetour', 'detours.cpp'),
 ]
 
 project = builder.LibraryProject(projectName)
