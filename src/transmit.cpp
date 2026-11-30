@@ -10,17 +10,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <vector>
 
 #include <basehandle.h>
 #include <const.h>
 #include <eiface.h>
 #include <iservernetworkable.h>
+#include <khook.hpp>
 
 IServerGameEnts *g_pServerGameEnts;
 CGlobalVars *gpGlobals;
-
-SH_DECL_HOOK3_void(IServerGameEnts, CheckTransmit, SH_NOATTRIB, 0, CCheckTransmitInfo *, const unsigned short *, int);
 
 namespace safeproxy {
 
@@ -28,7 +28,7 @@ TransmitStore g_TransmitStore;
 
 namespace {
 
-int s_CheckTransmitPostHookID;
+std::optional<KHook::Virtual<IServerGameEnts, void, CCheckTransmitInfo *, const unsigned short *, int>> s_CheckTransmitHook;
 
 int s_moveParentOffset;
 
@@ -91,7 +91,7 @@ std::array<int, MAX_EDICTS> s_occupiedSince;
 // SV_ComputeClientPacks runs one CheckTransmit per client, then packs.
 int s_checkTransmitsLeft;
 
-void Hook_CheckTransmit_Post(CCheckTransmitInfo *pInfo, const unsigned short *pEdictIndices, int nEdicts)
+KHook::Return<void> Hook_CheckTransmit_Post(IServerGameEnts *gameents, CCheckTransmitInfo *pInfo, const unsigned short *pEdictIndices, int nEdicts)
 {
 	if (s_snapshotEntitiesPending)
 	{
@@ -120,7 +120,7 @@ void Hook_CheckTransmit_Post(CCheckTransmitInfo *pInfo, const unsigned short *pE
 	// SetTransmit hooks can still raise state-change flags until the last CheckTransmit.
 	if (s_checkTransmitsLeft > 0 && --s_checkTransmitsLeft == 0)
 		NoteStateChanges();
-	RETURN_META(MRES_IGNORED);
+	return {KHook::Action::Ignore};
 }
 
 // Hide wins, otherwise the highest state.
@@ -159,39 +159,20 @@ bool HasUnsentAncestor(int entity_index, int self, const CBitVec<MAX_EDICTS> &se
 	return known;
 }
 
-// SH_MCALL skips the next hooked call, a moveparent's SetTransmit when this entity's vtable slot isn't hooked.
+class EmptyClass {};
+
 void CallOriginalSetTransmit(CBaseEntity *entity, CCheckTransmitInfo *pInfo)
 {
-	void **vfnptr = *reinterpret_cast<void ***>(entity) + g_Offsets.CBaseEntity_SetTransmit;
-	void *original = SH_GLOB_SHPTR->GetOrigVfnPtrEntry(vfnptr);
-	union
-	{
-		void (SourceHook::EmptyClass::*mfp)(CCheckTransmitInfo *, bool);
-		struct
-		{
-			void *addr;
-			intptr_t adjustor;
-		} s;
-	} u;
-	u.s.addr = original ? original : *vfnptr;
-	u.s.adjustor = 0;
-	(reinterpret_cast<SourceHook::EmptyClass *>(entity)->*u.mfp)(pInfo, true);
+	void *original = KHook::FindOriginalVirtual(*reinterpret_cast<void ***>(entity), g_Offsets.CBaseEntity_SetTransmit);
+	auto fn = KHook::BuildMFP<void (EmptyClass::*)(CCheckTransmitInfo *, bool)>(original);
+	(reinterpret_cast<EmptyClass *>(entity)->*fn)(pInfo, true);
 }
 
 int CallShouldTransmit(CBaseEntity *entity, const CCheckTransmitInfo *pInfo)
 {
-	union
-	{
-		int (SourceHook::EmptyClass::*mfp)(const CCheckTransmitInfo *);
-		struct
-		{
-			void *addr;
-			intptr_t adjustor;
-		} s;
-	} u;
-	u.s.addr = (*reinterpret_cast<void ***>(entity))[g_Offsets.CBaseEntity_ShouldTransmit];
-	u.s.adjustor = 0;
-	return (reinterpret_cast<SourceHook::EmptyClass *>(entity)->*u.mfp)(pInfo);
+	void *current = (*reinterpret_cast<void ***>(entity))[g_Offsets.CBaseEntity_ShouldTransmit];
+	auto fn = KHook::BuildMFP<int (EmptyClass::*)(const CCheckTransmitInfo *)>(current);
+	return (reinterpret_cast<EmptyClass *>(entity)->*fn)(pInfo);
 }
 
 // Like CheckTransmit, only asks ShouldTransmit of FL_EDICT_FULLCHECK entities, such as view models.
@@ -500,17 +481,20 @@ bool InstallTransmitHook(char *error, size_t maxlen)
 	}
 	s_moveParentOffset = info.actual_offset;
 
-	s_CheckTransmitPostHookID = SH_ADD_HOOK(IServerGameEnts, CheckTransmit, g_pServerGameEnts, SH_STATIC(Hook_CheckTransmit_Post), true);
+	const int index = KHook::GetVtableIndex(&IServerGameEnts::CheckTransmit);
+	if (index < 0)
+	{
+		snprintf(error, maxlen, "Could not hook IServerGameEnts::CheckTransmit");
+		return false;
+	}
+	s_CheckTransmitHook.emplace(index, nullptr, &Hook_CheckTransmit_Post);
+	s_CheckTransmitHook->Add(g_pServerGameEnts);
 	return true;
 }
 
 void UnloadTransmitHook()
 {
-	if (s_CheckTransmitPostHookID)
-	{
-		SH_REMOVE_HOOK_ID(s_CheckTransmitPostHookID);
-		s_CheckTransmitPostHookID = 0;
-	}
+	s_CheckTransmitHook.reset();
 }
 
 } // namespace safeproxy
