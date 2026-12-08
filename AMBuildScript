@@ -145,6 +145,29 @@ class ExtensionConfig(object):
     for cxx in self.all_targets:
         self.configure_cxx(cxx)
 
+  def configure_optimize(self, cxx):
+    if builder.options.opt != '1':
+      return
+    cxx.defines += ['NDEBUG']
+    if cxx.like('gcc'):
+      cxx.cflags += ['-O3']
+    elif cxx.family == 'msvc':
+      cxx.cflags += ['/Ox', '/Zo']
+      cxx.linkflags += ['/OPT:ICF', '/OPT:REF']
+
+  def configure_pre_sdk(self, cxx):
+    self.configure_optimize(cxx)
+
+    if not cxx.like('gcc'):
+      return
+
+    if cxx.target.arch in ['x86', 'x86_64']:
+      cxx.cflags += ['-msse']
+      if cxx.family == 'gcc':
+        cxx.cflags += ['-mfpmath=sse']
+    if cxx.target.platform == 'linux' and cxx.target.arch == 'x86':
+      cxx.cflags += ['-mstackrealign']
+
   def configure_cxx(self, cxx):
     if cxx.family == 'msvc':
       if cxx.version < 1929 and builder.options.generator != 'vs':
@@ -160,10 +183,6 @@ class ExtensionConfig(object):
       self.configure_gcc(cxx)
     elif cxx.family == 'msvc':
       self.configure_msvc(cxx)
-
-    # Optimization
-    if builder.options.opt == '1':
-      cxx.defines += ['NDEBUG']
 
     # Debugging
     if builder.options.debug == '1':
@@ -200,7 +219,6 @@ class ExtensionConfig(object):
       '-Wno-unused',
       '-Wno-switch',
       '-Wno-array-bounds',
-      '-msse',
       '-Wno-unknown-pragmas',
       '-Wno-dangling-else',
       '-fvisibility=hidden',
@@ -251,12 +269,8 @@ class ExtensionConfig(object):
       ]
 
     if have_gcc:
-      cxx.cflags += ['-mfpmath=sse']
       cxx.cflags += ['-Wno-maybe-uninitialized']
       cxx.cxxflags += ['-Wno-volatile']
-
-    if builder.options.opt == '1':
-      cxx.cflags += ['-O3']
 
     # Don't omit the frame pointer.
     cxx.cflags += ['-fno-omit-frame-pointer']
@@ -298,10 +312,6 @@ class ExtensionConfig(object):
       'odbccp32.lib',
     ]
 
-    if builder.options.opt == '1':
-      cxx.cflags += ['/Ox', '/Zo']
-      cxx.linkflags += ['/OPT:ICF', '/OPT:REF']
-
     if builder.options.debug == '1':
       cxx.cflags += ['/Od', '/RTC1']
 
@@ -311,8 +321,6 @@ class ExtensionConfig(object):
 
   def configure_linux(self, cxx):
     cxx.defines += ['LINUX', '_LINUX', 'POSIX', '_FILE_OFFSET_BITS=64']
-    if cxx.target.arch == 'x86':
-      cxx.cflags += ['-mstackrealign']
     cxx.linkflags += ['-lm']
     if cxx.family == 'gcc':
       cxx.linkflags += ['-static-libgcc']
@@ -388,6 +396,8 @@ if getattr(builder, 'target', None) is not None:
     os._exit(1)
 
 Extension = ExtensionConfig()
+for cxx in Extension.all_targets:
+  Extension.configure_pre_sdk(cxx)
 Extension.detectSDKs()
 Extension.configure()
 
