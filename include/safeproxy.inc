@@ -475,7 +475,7 @@ native void SafeProxy_SetPropBitsCallback(int entity, const char[] prop, SafePro
  * @error           Invalid, non-networked or world entity, invalid or disconnected recipient, invalid state, or SafeProxyTransmit_Normal for SAFEPROXY_ALL_CLIENTS.
  *
  * @note            Hide beats ForceWithChildren beats Force beats Normal across plugins.
- * @note            A Hide on or above a player doesn't hide it, its moveparent ancestors or anything parented to it from that player.
+ * @note            A Hide on or above a player doesn't hide it, its moveparent ancestors or anything parented to it from that player or its first-person spectators.
  * @note            ForceWithChildren skips children the game reserves for other clients, like another player's view model, and everything parented to them.
  * @note            SourceTV and Replay ignore transmit states.
  */

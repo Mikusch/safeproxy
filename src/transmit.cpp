@@ -16,6 +16,7 @@
 #include <const.h>
 #include <eiface.h>
 #include <iservernetworkable.h>
+#include <shareddefs.h>
 
 IServerGameEnts *g_pServerGameEnts;
 CGlobalVars *gpGlobals;
@@ -31,6 +32,8 @@ namespace {
 int s_CheckTransmitPostHookID;
 
 int s_moveParentOffset;
+int s_observerModeOffset;
+int s_observerTargetOffset;
 
 int GetMoveParentIndex(int entity_index)
 {
@@ -40,6 +43,29 @@ int GetMoveParentIndex(int entity_index)
 		return -1;
 	CBaseHandle *pHandle = reinterpret_cast<CBaseHandle *>(reinterpret_cast<uint8_t *>(unk) + s_moveParentOffset);
 	return gamehelpers->GetHandleEntity(*pHandle) ? pHandle->GetEntryIndex() : -1;
+}
+
+int GetInEyeTargetIndex(int client)
+{
+	IServerUnknown *unk = LiveUnknown(client);
+	if (!unk)
+		return -1;
+	uint8_t *base = reinterpret_cast<uint8_t *>(unk);
+	if (*reinterpret_cast<int *>(base + s_observerModeOffset) != OBS_MODE_IN_EYE)
+		return -1;
+	edict_t *target = gamehelpers->GetHandleEntity(*reinterpret_cast<CBaseHandle *>(base + s_observerTargetOffset));
+	const int target_index = target ? gamehelpers->IndexOfEdict(target) : -1;
+	return target_index >= 1 && target_index <= gpGlobals->maxClients && target_index != client ? target_index : -1;
+}
+
+bool IsMoveParentAncestor(int ancestor, int entity_index)
+{
+	for (int parent = entity_index > 0 ? GetMoveParentIndex(entity_index) : -1; parent > 0; parent = GetMoveParentIndex(parent))
+	{
+		if (parent == ancestor)
+			return true;
+	}
+	return false;
 }
 
 constexpr int kMoveParentUncomputed = -2;
@@ -138,13 +164,13 @@ TransmitState Compose(const Layers<TransmitState> &layers)
 	return out;
 }
 
-bool IsUnderHide(int entity_index, int self, const std::bitset<MAX_EDICTS> &hidden, std::array<int8_t, MAX_EDICTS> &memo)
+bool IsUnderHide(int entity_index, int self, int target, const std::bitset<MAX_EDICTS> &hidden, std::array<int8_t, MAX_EDICTS> &memo)
 {
-	if (entity_index <= 0 || entity_index == self)
+	if (entity_index <= 0 || entity_index == self || entity_index == target)
 		return false;
 	int8_t &known = memo[entity_index];
 	if (known < 0)
-		known = hidden.test(entity_index) || IsUnderHide(GetMoveParentIndexCached(entity_index), self, hidden, memo);
+		known = hidden.test(entity_index) || IsUnderHide(GetMoveParentIndexCached(entity_index), self, target, hidden, memo);
 	return known;
 }
 
@@ -292,13 +318,11 @@ bool TransmitStore::IsHidden(const CBaseHandle &entity, int slot) const
 
 	// Cached moveparents can be stale here, they're filled during the transmit pass.
 	const int self = slot + 1;
-	for (int parent = GetMoveParentIndex(self); parent > 0; parent = GetMoveParentIndex(parent))
-	{
-		if (parent == entity_index)
-			return false;
-	}
+	const int target = GetInEyeTargetIndex(self);
+	if (IsMoveParentAncestor(entity_index, self) || IsMoveParentAncestor(entity_index, target))
+		return false;
 
-	for (int e = entity_index; e > 0 && e != self; e = GetMoveParentIndex(e))
+	for (int e = entity_index; e > 0 && e != self && e != target; e = GetMoveParentIndex(e))
 	{
 		auto it = FindLive(m_entries, LiveHandle(e));
 		if (it == m_entries.end())
@@ -416,11 +440,18 @@ void TransmitStore::ApplyToTransmitInfo(CCheckTransmitInfo *pInfo, int slot, con
 	for (int parent = GetMoveParentIndexCached(self); parent > 0; parent = GetMoveParentIndexCached(parent))
 		self_chain.set(parent);
 
+	// Hides don't reach the player the recipient spectates in first person either, the game sends it with its view model.
+	// Unlike the recipient's own player, the game can still refuse it, so the orphan pass doesn't spare its chain.
+	const int target = hidden.any() ? GetInEyeTargetIndex(self) : -1;
+	std::bitset<MAX_EDICTS> target_chain;
+	for (int parent = target > 0 ? GetMoveParentIndexCached(target) : -1; parent > 0; parent = GetMoveParentIndexCached(parent))
+		target_chain.set(parent);
+
 	std::array<int8_t, MAX_EDICTS> under_hide;
 	if (hidden.any())
 		under_hide.fill(-1);
 	auto is_hidden = [&](int entity_index) {
-		return hidden.any() && !self_chain.test(entity_index) && IsUnderHide(entity_index, self, hidden, under_hide);
+		return hidden.any() && !self_chain.test(entity_index) && !target_chain.test(entity_index) && IsUnderHide(entity_index, self, target, hidden, under_hide);
 	};
 
 	if (!forced.empty())
@@ -492,13 +523,27 @@ void TransmitStore::Clear()
 
 bool InstallTransmitHook(char *error, size_t maxlen)
 {
-	sm_sendprop_info_t info;
-	if (!gamehelpers->FindSendPropInfo("CBaseEntity", "moveparent", &info))
+	const struct
 	{
-		snprintf(error, maxlen, "Could not find SendProp CBaseEntity::moveparent");
-		return false;
+		const char *server_class;
+		const char *name;
+		int *offset;
+	} props[] = {
+		{ "CBaseEntity", "moveparent", &s_moveParentOffset },
+		{ "CBasePlayer", "m_iObserverMode", &s_observerModeOffset },
+		{ "CBasePlayer", "m_hObserverTarget", &s_observerTargetOffset },
+	};
+
+	for (const auto &prop : props)
+	{
+		sm_sendprop_info_t info;
+		if (!gamehelpers->FindSendPropInfo(prop.server_class, prop.name, &info))
+		{
+			snprintf(error, maxlen, "Could not find SendProp %s::%s", prop.server_class, prop.name);
+			return false;
+		}
+		*prop.offset = info.actual_offset;
 	}
-	s_moveParentOffset = info.actual_offset;
 
 	s_CheckTransmitPostHookID = SH_ADD_HOOK(IServerGameEnts, CheckTransmit, g_pServerGameEnts, SH_STATIC(Hook_CheckTransmit_Post), true);
 	return true;
