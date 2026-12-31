@@ -10,6 +10,7 @@
 			"game"	"hl2mp"
 			"game"	"left4dead"
 			"game"	"left4dead2"
+			"game"	"tf2classified"
 		}
 
 		"Signatures"

@@ -10,6 +10,7 @@ It is designed as a safer, modern, and more performant alternative to [SendProxy
 Supported Games:
 
 * Team Fortress 2
+* Team Fortress 2 Classified
 * Counter-Strike: Source
 * Half-Life 2: Deathmatch
 * Day of Defeat: Source
